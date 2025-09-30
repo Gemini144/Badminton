@@ -1,0 +1,439 @@
+# badminton.py
+import pygame
+import sys
+import math
+import random
+
+# ---------- Configuration ----------
+WIDTH, HEIGHT = 900, 600
+FPS = 60
+
+PLAYER_WIDTH, PLAYER_HEIGHT = 80, 14
+PLAYER_Y = HEIGHT - 80  # bottom player's y
+AI_Y = 80               # top player's y
+PLAYER_SPEED = 6
+AI_SPEED = 5.0
+
+SHUTTLE_RADIUS = 8
+GRAVITY = 0.25
+AIR_DRAG = 0.998
+
+NET_HEIGHT = 90
+NET_WIDTH = 6
+
+SERVE_SPEED = 6.5
+HIT_BOOST = 1.6   # multiplier for smash/strong hit
+SOFT_BOOST = 1.05
+
+WIN_POINTS = 21
+MAX_POINTS = 30
+MIN_LEAD = 2
+
+FONT_SIZE = 24
+BIG_FONT_SIZE = 48
+
+# ---------- Initialize pygame ----------
+pygame.init()
+screen = pygame.display.set_mode((WIDTH, HEIGHT))
+pygame.display.set_caption("Badminton (Simple Pygame)")
+clock = pygame.time.Clock()
+font = pygame.font.SysFont("Arial", FONT_SIZE)
+big_font = pygame.font.SysFont("Arial", BIG_FONT_SIZE)
+
+# ---------- Game classes ----------
+class Player:
+    def __init__(self, x, y, is_ai=False):
+        self.x = x
+        self.y = y
+        self.w = PLAYER_WIDTH
+        self.h = PLAYER_HEIGHT
+        self.speed = AI_SPEED if is_ai else PLAYER_SPEED
+        self.is_ai = is_ai
+        self.score = 0
+        self.swing_cooldown = 0   # frames remaining before next swing allowed
+        self.swing_duration = 6
+        self.swing_active = False
+        self.facing = 1  # 1 right, -1 left
+
+    @property
+    def rect(self):
+        return pygame.Rect(self.x - self.w // 2, self.y - self.h // 2, self.w, self.h)
+
+    def update(self):
+        if self.swing_cooldown > 0:
+            self.swing_cooldown -= 1
+        if self.swing_active and self.swing_cooldown <= 0:
+            self.swing_active = False
+
+    def swing(self):
+        if self.swing_cooldown <= 0:
+            self.swing_active = True
+            self.swing_cooldown = 20  # small cooldown
+
+    def draw(self, surf, color):
+        # racket as rectangle + a small handle
+        r = self.rect
+        pygame.draw.rect(surf, color, r, border_radius=6)
+        # small handle
+        handle_w = 8
+        if self.y > HEIGHT // 2:
+            handle_rect = pygame.Rect(r.centerx - handle_w//2, r.bottom, handle_w, 12)
+        else:
+            handle_rect = pygame.Rect(r.centerx - handle_w//2, r.top - 12, handle_w, 12)
+        pygame.draw.rect(surf, color, handle_rect)
+        # draw swing arc if active
+        if self.swing_active:
+            arc_radius = 50
+            center = (r.centerx, r.centery)
+            start = -math.pi/2 if self.y > HEIGHT//2 else math.pi/2
+            pygame.draw.arc(surf, (255,200,60), (center[0]-arc_radius, center[1]-arc_radius, arc_radius*2, arc_radius*2),
+                            start-0.6, start+0.6, 3)
+
+
+class Shuttle:
+    def __init__(self, x, y, vx=0.0, vy=0.0):
+        self.x = x
+        self.y = y
+        self.vx = vx
+        self.vy = vy
+        self.radius = SHUTTLE_RADIUS
+        self.in_play = False
+
+    def reset_for_serve(self, server_bottom=True):
+        # position shuttle near server racket and give small initial speed
+        margin = 60
+        if server_bottom:
+            self.x = WIDTH // 2
+            self.y = PLAYER_Y - 60
+            angle = random.uniform(-1.0, -0.4)  # go upwards
+        else:
+            self.x = WIDTH // 2
+            self.y = AI_Y + 60
+            angle = random.uniform(0.4, 1.0)  # go downwards
+
+        self.vx = SERVE_SPEED * math.cos(angle)
+        self.vy = SERVE_SPEED * math.sin(angle)
+        self.in_play = False
+
+    def apply_physics(self):
+        # gravity
+        self.vy += GRAVITY
+        # drag
+        self.vx *= AIR_DRAG
+        self.vy *= AIR_DRAG
+        # move
+        self.x += self.vx
+        self.y += self.vy
+
+    def draw(self, surf):
+        # simple shuttle: circle + little tail lines
+        pygame.draw.circle(surf, (220, 220, 255), (int(self.x), int(self.y)), self.radius)
+        # tail
+        tail_len = 12
+        tail_x = int(self.x - self.vx * 1.6)
+        tail_y = int(self.y - self.vy * 1.6)
+        pygame.draw.line(surf, (200,200,200), (int(self.x), int(self.y)), (tail_x, tail_y), 2)
+
+    def rect(self):
+        return pygame.Rect(self.x - self.radius, self.y - self.radius, self.radius*2, self.radius*2)
+
+
+# ---------- Utility functions ----------
+def draw_net(surface):
+    net_x = WIDTH // 2
+    pygame.draw.rect(surface, (80, 80, 80), (net_x - NET_WIDTH//2, HEIGHT//2 - NET_HEIGHT//2, NET_WIDTH, NET_HEIGHT))
+    # dashed lines to look like net pattern
+    dash_h = 6
+    gap = 4
+    cols = 10
+    for i in range(cols):
+        x = net_x - NET_WIDTH//2 + (i - cols//2) * 4
+        for y in range(int(HEIGHT//2 - NET_HEIGHT//2), int(HEIGHT//2 + NET_HEIGHT//2), dash_h + gap):
+            pygame.draw.line(surface, (120,120,120), (x, y), (x, y+dash_h), 1)
+
+
+def clamp(n, a, b):
+    return max(a, min(b, n))
+
+
+def point_winner_check(shuttle, bottom_player, top_player):
+    # If shuttle y goes below bottom ground (bottom missed) -> top player wins point
+    # If shuttle y goes above top boundary -> bottom player wins point
+    if shuttle.y - shuttle.radius > HEIGHT:
+        return "top"
+    if shuttle.y + shuttle.radius < 0:
+        return "bottom"
+    return None
+
+
+def check_racket_collision(shuttle, player):
+    # check proximity between shuttle and racket rectangle
+    r = player.rect
+    # enlarge rect to make hitting easier
+    hit_box = r.inflate(20, 20)
+    if hit_box.collidepoint(shuttle.x, shuttle.y):
+        return True
+    return False
+
+
+def reflect_shuttle_from_racket(shuttle, player):
+    # Basic physics: alter vx, vy depending on where the shuttle hits relative to racket center
+    r = player.rect
+    # relative horizontal offset: -1..1
+    rel_x = (shuttle.x - r.centerx) / (r.width / 2)
+    rel_x = clamp(rel_x, -1.0, 1.0)
+    # set vertical direction depending on which side the player is
+    if player.y > HEIGHT // 2:
+        # bottom player: send shuttle upward
+        base_angle = -math.pi/2  # up
+    else:
+        base_angle = math.pi/2  # down
+
+    # bias angle by rel_x
+    angle = base_angle + rel_x * (math.pi/6)  # +/- 30 degrees
+    speed = math.hypot(shuttle.vx, shuttle.vy)
+    if speed < 2.2:
+        speed = 2.2
+
+    # if player is swinging actively, boost speed (smash)
+    if player.swing_active:
+        speed *= HIT_BOOST
+    else:
+        speed *= SOFT_BOOST
+
+    # set new velocities
+    shuttle.vx = speed * math.cos(angle) + player.facing * 0.3
+    shuttle.vy = speed * math.sin(angle)
+    # move shuttle slightly outside racket to avoid sticking
+    shuttle.x += shuttle.vx * 0.5
+    shuttle.y += shuttle.vy * 0.5
+    shuttle.in_play = True
+
+
+def serve_point(shuttle, server_bottom):
+    shuttle.reset_for_serve(server_bottom)
+    shuttle.in_play = False
+
+
+def score_text(bottom_player, top_player):
+    return f"{bottom_player.score}  -  {top_player.score}"
+
+
+def check_match_winner(bottom_player, top_player):
+    # Check winner with rules: first to WIN_POINTS with at least MIN_LEAD, or first to MAX_POINTS
+    for p, opponent in [(bottom_player, top_player), (top_player, bottom_player)]:
+        if p.score >= WIN_POINTS and (p.score - opponent.score) >= MIN_LEAD:
+            return p
+        if p.score == MAX_POINTS and p.score > opponent.score:
+            return p
+    return None
+
+# ---------- Game state ----------
+def new_match():
+    bottom = Player(WIDTH//2, PLAYER_Y, is_ai=False)
+    top = Player(WIDTH//2, AI_Y, is_ai=True)
+    shuttle = Shuttle(WIDTH//2, HEIGHT//2)
+    server_bottom = True  # who serves first
+    shuttle.reset_for_serve(server_bottom)
+    shuttle.in_play = False
+    return bottom, top, shuttle, server_bottom
+
+bottom_player, top_player, shuttle, server_bottom = new_match()
+paused = False
+match_winner = None
+serve_wait = 0  # small delay counter between points
+
+# ---------- Main loop ----------
+def main_loop():
+    global bottom_player, top_player, shuttle, server_bottom, paused, match_winner, serve_wait
+    running = True
+
+    # Input state
+    move_left = move_right = False
+
+    while running:
+        dt = clock.tick(FPS) / 1000.0  # seconds per frame
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                running = False
+                break
+
+            if event.type == pygame.KEYDOWN:
+                if event.key == pygame.K_a:
+                    move_left = True
+                if event.key == pygame.K_d:
+                    move_right = True
+                if event.key == pygame.K_SPACE and not paused:
+                    bottom_player.swing()
+                if event.key == pygame.K_p:
+                    paused = not paused
+                if event.key == pygame.K_r:
+                    bottom_player, top_player, shuttle, server_bottom = new_match()
+                    match_winner = None
+                    serve_wait = 0
+
+            if event.type == pygame.KEYUP:
+                if event.key == pygame.K_a:
+                    move_left = False
+                if event.key == pygame.K_d:
+                    move_right = False
+
+        if not running:
+            break
+
+        if paused:
+            # draw pause screen
+            draw_scene(paused=True)
+            continue
+
+        # update players
+        bottom_player.update()
+        top_player.update()
+
+        # bottom player movement
+        if move_left and not move_right:
+            bottom_player.x -= bottom_player.speed
+            bottom_player.facing = -1
+        if move_right and not move_left:
+            bottom_player.x += bottom_player.speed
+            bottom_player.facing = 1
+        if not move_left and not move_right:
+            # no change
+            pass
+
+        # clamp positions
+        half_w = PLAYER_WIDTH // 2
+        bottom_player.x = clamp(bottom_player.x, half_w, WIDTH - half_w)
+        top_player.x = clamp(top_player.x, half_w, WIDTH - half_w)
+
+        # AI: simple behavior - move toward shuttle x, attempt to swing when close
+        # If shuttle on AI side and descending toward AI, try to intercept
+        if top_player.is_ai:
+            # decide target: shuttle.x if shuttle is above center or moving toward top
+            target_x = shuttle.x
+            # smoothing AI movement
+            dx = target_x - top_player.x
+            if abs(dx) > 6:
+                top_player.x += clamp(dx, -top_player.speed, top_player.speed)
+                top_player.facing = 1 if dx > 0 else -1
+
+            # decide to swing: if shuttle close vertically and horizontally
+            if check_racket_collision(shuttle, top_player):
+                # Randomize whether AI does a strong smash depending on shuttle speed & randomness
+                if random.random() < 0.92:
+                    top_player.swing()
+                else:
+                    # sometimes not swing to give player chance
+                    pass
+
+        # physics for shuttle
+        if not shuttle.in_play and serve_wait > 0:
+            serve_wait -= 1
+            # small delay before serve
+            if serve_wait == 0:
+                shuttle.in_play = True
+
+        if not shuttle.in_play and serve_wait == 0:
+            # we allow immediate in_play for serve
+            shuttle.in_play = True
+
+        shuttle.apply_physics()
+
+        # wall bounce (sides)
+        if shuttle.x - shuttle.radius < 0:
+            shuttle.x = shuttle.radius
+            shuttle.vx = -shuttle.vx * 0.8
+        if shuttle.x + shuttle.radius > WIDTH:
+            shuttle.x = WIDTH - shuttle.radius
+            shuttle.vx = -shuttle.vx * 0.8
+
+        # handle collision with rackets
+        if check_racket_collision(shuttle, bottom_player):
+            # only hit if shuttle is moving toward the player (so it's realistic)
+            if shuttle.vy > 0 or shuttle.y > bottom_player.y - 80:
+                reflect_shuttle_from_racket(shuttle, bottom_player)
+        if check_racket_collision(shuttle, top_player):
+            if shuttle.vy < 0 or shuttle.y < top_player.y + 80:
+                reflect_shuttle_from_racket(shuttle, top_player)
+
+        # check point scoring
+        winner = point_winner_check(shuttle, bottom_player, top_player)
+        if winner:
+            if winner == "bottom":
+                bottom_player.score += 1
+                server_bottom = False  # serve alternates to receiver
+            else:
+                top_player.score += 1
+                server_bottom = True
+            # check match winner
+            match_winner = check_match_winner(bottom_player, top_player)
+            # reset shuttle for next serve
+            shuttle.reset_for_serve(server_bottom)
+            shuttle.in_play = False
+            serve_wait = FPS // 2  # half a second delay
+
+        # draw
+        draw_scene(paused=False)
+
+    pygame.quit()
+    sys.exit()
+
+
+def draw_scene(paused=False):
+    global bottom_player, top_player, shuttle, match_winner
+    screen.fill((20, 120, 40))  # court green-ish
+
+    # draw court lines
+    court_margin = 40
+    pygame.draw.rect(screen, (50, 160, 80), (court_margin, court_margin, WIDTH - court_margin*2, HEIGHT - court_margin*2), border_radius=8)
+    # center line
+    pygame.draw.line(screen, (200, 200, 200), (0, HEIGHT//2), (WIDTH, HEIGHT//2), 2)
+
+    # net
+    draw_net(screen)
+
+    # draw players
+    bottom_player.draw(screen, (200, 50, 50))
+    top_player.draw(screen, (50, 50, 200))
+
+    # draw scores
+    score_surf = big_font.render(f"{bottom_player.score}  -  {top_player.score}", True, (255, 255, 255))
+    screen.blit(score_surf, (WIDTH//2 - score_surf.get_width()//2, 10))
+
+    # draw instructions small
+    instr = font.render("A/D move  •  SPACE swing  •  P pause  •  R restart", True, (240,240,240))
+    screen.blit(instr, (WIDTH//2 - instr.get_width()//2, HEIGHT - 30))
+
+    # draw shuttle
+    if shuttle:
+        shuttle.draw(screen)
+
+    # draw serve indicator
+    srv = "Bottom" if server_bottom else "Top"
+    serve_text = font.render(f"Serve: {srv}", True, (240,240,240))
+    screen.blit(serve_text, (10, 10))
+
+    # paused overlay
+    if paused:
+        ov = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        ov.fill((0,0,0,120))
+        screen.blit(ov, (0,0))
+        ptext = big_font.render("PAUSED", True, (255,255,255))
+        screen.blit(ptext, (WIDTH//2 - ptext.get_width()//2, HEIGHT//2 - ptext.get_height()//2))
+
+    # match winner overlay
+    if match_winner:
+        ov = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
+        ov.fill((0,0,0,150))
+        screen.blit(ov, (0,0))
+        w_text = big_font.render("MATCH WON", True, (255, 220, 80))
+        who = "You" if match_winner is bottom_player else "Opponent"
+        who_text = font.render(f"{who} won {bottom_player.score} - {top_player.score}", True, (255,255,255))
+        screen.blit(w_text, (WIDTH//2 - w_text.get_width()//2, HEIGHT//2 - 60))
+        screen.blit(who_text, (WIDTH//2 - who_text.get_width()//2, HEIGHT//2 + 8))
+
+    pygame.display.flip()
+
+# ---------- Run ----------
+if __name__ == "__main__":
+    main_loop()
